@@ -6,7 +6,7 @@ from typer.testing import CliRunner
 
 from prrev.cli import app
 from prrev.llm.anthropic import AnthropicProvider
-from prrev.llm.base import ReviewItem, ReviewResult
+from prrev.llm.base import ModelNotFoundError, ReviewItem, ReviewResult
 from prrev.llm.ensemble import EnsembleProvider
 from prrev.llm.openai import OpenAIProvider
 
@@ -27,6 +27,17 @@ def _warning_item():
         line=5,
         summary="unused var",
         explanation="x is never read",
+    )
+
+
+def _notice():
+    return ReviewItem(
+        severity="warning",
+        file="big.py",
+        line=None,
+        summary="partially reviewed, 1 oversized hunk(s) skipped",
+        explanation="not reviewed",
+        notice=True,
     )
 
 
@@ -115,6 +126,19 @@ class TestDebug:
         result = runner.invoke(app, ["."])
         assert result.exit_code == 2
         assert "error: review failed: boom" in result.output
+
+
+class TestModelNotFound:
+    @patch("prrev.cli.review_diff", new_callable=AsyncMock)
+    @patch("prrev.cli.get_diff", return_value="diff content")
+    @patch("prrev.cli.load_config")
+    def test_unknown_model_is_a_short_error(self, mock_config, mock_diff, mock_review):
+        mock_config.return_value = _mock_config()
+        mock_review.side_effect = ModelNotFoundError("anthropic", "claude-nope")
+        result = runner.invoke(app, [".", "--model", "claude-nope"])
+        assert result.exit_code == 2
+        assert "error: model claude-nope not found for provider anthropic" in result.output
+        assert "Traceback" not in result.output
 
 
 class TestFileCount:
@@ -210,19 +234,90 @@ class TestFailOn:
     @patch("prrev.cli.review_diff", new_callable=AsyncMock)
     @patch("prrev.cli.get_diff", return_value="diff content")
     @patch("prrev.cli.load_config")
-    def test_notices_dont_trip_threshold(self, mock_config, mock_diff, mock_review):
-        # a skipped-file notice is severity warning but shouldnt fail ci
+    def test_notice_fails_closed(self, mock_config, mock_diff, mock_review):
+        # a skipped hunk means part of the diff went unread. padding a hunk
+        # past the context window used to get it thru ci with exit 0
         mock_config.return_value = _mock_config()
-        notice = ReviewItem(
-            severity="warning",
-            file="big.py",
-            line=None,
-            summary="file skipped, too large for context window",
-            explanation="not reviewed",
-            notice=True,
-        )
-        mock_review.return_value = _mock_review_result([notice])
+        mock_review.return_value = _mock_review_result([_notice()])
         result = runner.invoke(app, ["--fail-on", "warning", "."])
+        assert result.exit_code == 1
+        assert "review incomplete" in result.output
+        assert "big.py" in result.output
+
+    @patch("prrev.cli.review_diff", new_callable=AsyncMock)
+    @patch("prrev.cli.get_diff", return_value="diff content")
+    @patch("prrev.cli.load_config")
+    def test_notice_fails_closed_even_on_critical(self, mock_config, mock_diff, mock_review):
+        mock_config.return_value = _mock_config()
+        mock_review.return_value = _mock_review_result([_notice()])
+        result = runner.invoke(app, ["--fail-on", "critical", "."])
+        assert result.exit_code == 1
+
+    @patch("prrev.cli.review_diff", new_callable=AsyncMock)
+    @patch("prrev.cli.get_diff", return_value="diff content")
+    @patch("prrev.cli.load_config")
+    def test_allow_partial_accepts_notices(self, mock_config, mock_diff, mock_review):
+        mock_config.return_value = _mock_config()
+        mock_review.return_value = _mock_review_result([_notice()])
+        result = runner.invoke(app, ["--fail-on", "warning", "--allow-partial", "."])
+        assert result.exit_code == 0
+
+    @patch("prrev.cli.review_diff", new_callable=AsyncMock)
+    @patch("prrev.cli.get_diff", return_value="diff content")
+    @patch("prrev.cli.load_config")
+    def test_allow_partial_still_fails_on_findings(self, mock_config, mock_diff, mock_review):
+        mock_config.return_value = _mock_config()
+        mock_review.return_value = _mock_review_result([_notice(), _warning_item()])
+        result = runner.invoke(app, ["--fail-on", "warning", "--allow-partial", "."])
+        assert result.exit_code == 1
+
+    @patch("prrev.cli.review_diff", new_callable=AsyncMock)
+    @patch("prrev.cli.get_diff", return_value="diff content")
+    @patch("prrev.cli.load_config")
+    def test_notices_ignored_without_fail_on(self, mock_config, mock_diff, mock_review):
+        mock_config.return_value = _mock_config()
+        mock_review.return_value = _mock_review_result([_notice()])
+        result = runner.invoke(app, ["."])
+        assert result.exit_code == 0
+
+    @patch("prrev.cli.load_config")
+    def test_allow_partial_needs_fail_on(self, mock_config):
+        mock_config.return_value = _mock_config()
+        result = runner.invoke(app, [".", "--allow-partial"])
+        assert result.exit_code == 2
+        assert "--allow-partial only applies" in result.output
+
+    @patch("prrev.cli.review_diff", new_callable=AsyncMock)
+    @patch("prrev.cli.get_diff", return_value="diff content")
+    @patch("prrev.cli.load_config")
+    def test_truncated_notice_still_fails_closed(self, mock_config, mock_diff, mock_review):
+        # max_items cut the notice from the display, it still counts
+        mock_config.return_value = _mock_config()
+        mock_review.return_value = ReviewResult(items=[], summary="s", gate_items=[_notice()])
+        result = runner.invoke(app, ["--fail-on", "critical", "."])
+        assert result.exit_code == 1
+
+    @patch("prrev.cli.review_diff", new_callable=AsyncMock)
+    @patch("prrev.cli.get_diff", return_value="diff content")
+    @patch("prrev.cli.load_config")
+    def test_gate_items_trip_threshold(self, mock_config, mock_diff, mock_review):
+        # an ensemble sub-review flagged a warning the judge dropped
+        mock_config.return_value = _mock_config()
+        mock_review.return_value = ReviewResult(
+            items=[], summary="judge says fine", gate_items=[_warning_item()]
+        )
+        result = runner.invoke(app, ["--fail-on", "warning", "."])
+        assert result.exit_code == 1
+        assert "not shown above" in result.output
+        assert "app.py:5" in result.output
+
+    @patch("prrev.cli.review_diff", new_callable=AsyncMock)
+    @patch("prrev.cli.get_diff", return_value="diff content")
+    @patch("prrev.cli.load_config")
+    def test_gate_items_below_threshold_pass(self, mock_config, mock_diff, mock_review):
+        mock_config.return_value = _mock_config()
+        mock_review.return_value = ReviewResult(items=[], summary="s", gate_items=[_warning_item()])
+        result = runner.invoke(app, ["--fail-on", "critical", "."])
         assert result.exit_code == 0
 
     def test_invalid_fail_on_exits_2(self):
@@ -340,7 +435,7 @@ class TestEnsembleCli:
         llm = mock_review.call_args.args[0]
         by_type = {type(p).__name__: p.model for p in llm.providers}
         assert by_type["AnthropicProvider"] == "claude-haiku-4-5"
-        assert by_type["OpenAIProvider"] == "gpt-5.6-terra"
+        assert by_type["OpenAIProvider"] == "gpt-6.2-sol"
 
     @patch("prrev.cli.load_config")
     def test_unknown_provider_in_model_pair(self, mock_config):
@@ -415,8 +510,8 @@ class TestEnsembleCli:
         llm = mock_review.call_args.args[0]
         # members kept their own defaults, generic model did not leak
         by_type = {type(p).__name__: p.model for p in llm.providers}
-        assert by_type["AnthropicProvider"] == "claude-sonnet-5"
-        assert by_type["OpenAIProvider"] == "gpt-5.6-terra"
+        assert by_type["AnthropicProvider"] == "claude-opus-5-5"
+        assert by_type["OpenAIProvider"] == "gpt-6.2-sol"
 
     @patch("prrev.cli.load_config")
     def test_duplicate_bare_model_rejected(self, mock_config):
@@ -474,32 +569,44 @@ class TestGitHubUrl:
     @patch("prrev.cli.review_diff", new_callable=AsyncMock)
     @patch("prrev.cli.fetch_pr", new_callable=AsyncMock)
     @patch("prrev.cli.load_config")
-    def test_body_excludes_inline_items(self, mock_config, mock_fetch, mock_review, mock_post):
-        # located items go inline, the body carries only unplaceable ones
+    def test_post_hands_result_and_diff_to_github(
+        self, mock_config, mock_fetch, mock_review, mock_post
+    ):
+        # post_review does the inline/body split against the reviewed diff
         mock_config.return_value = _mock_config(github_token="tok")
         mock_fetch.return_value = MagicMock(number=1, title="t", diff="diff --git a/x b/x\n")
-        inline = ReviewItem(
-            severity="warning",
-            file="app.py",
-            line=5,
-            summary="inline finding",
-            explanation="on a line",
-        )
-        unplaced = ReviewItem(
-            severity="suggestion",
-            file="app.py",
-            line=None,
-            summary="general finding",
-            explanation="no line",
-        )
-        mock_review.return_value = ReviewResult(items=[inline, unplaced], summary="sum")
+        review = ReviewResult(items=[_warning_item()], summary="sum")
+        mock_review.return_value = review
         result = runner.invoke(app, ["https://github.com/user/repo/pull/1", "--post"])
         assert result.exit_code == 0
-        body = mock_post.call_args.args[3]
-        assert "general finding" in body
-        assert "inline finding" not in body
-        assert "No issues found." not in body
-        assert len(mock_post.call_args.kwargs["items"]) == 2
+        assert mock_post.call_args.args[3] is review
+        assert mock_post.call_args.kwargs["diff"] == "diff --git a/x b/x\n"
+
+    @patch("prrev.cli.review_diff", new_callable=AsyncMock)
+    @patch("prrev.cli.fetch_pr", new_callable=AsyncMock)
+    @patch("prrev.cli.load_config")
+    def test_control_chars_in_pr_title_stripped(self, mock_config, mock_fetch, mock_review):
+        # osc-8 hyperlink, ansi color and a bidi override in the title
+        mock_config.return_value = _mock_config(github_token="tok")
+        title = "fix \x1b]8;;http://evil\x07docs\x1b]8;;\x07 \x1b[31mred\u202e"
+        mock_fetch.return_value = MagicMock(number=3, title=title, diff="diff --git a/x b/x\n")
+        mock_review.return_value = _mock_review_result()
+        result = runner.invoke(app, ["https://github.com/user/repo/pull/3"])
+        assert result.exit_code == 0
+        assert "\x1b" not in result.output
+        assert "\u202e" not in result.output
+        assert "docs" in result.output
+
+    @patch("prrev.cli.review_diff", new_callable=AsyncMock)
+    @patch("prrev.cli.fetch_pr", new_callable=AsyncMock)
+    @patch("prrev.cli.load_config")
+    def test_unknown_model_exits_2_on_pr(self, mock_config, mock_fetch, mock_review):
+        mock_config.return_value = _mock_config(github_token="tok")
+        mock_fetch.return_value = MagicMock(number=1, title="t", diff="diff --git a/x b/x\n")
+        mock_review.side_effect = ModelNotFoundError("openai", "gpt-nope")
+        result = runner.invoke(app, ["https://github.com/user/repo/pull/1"])
+        assert result.exit_code == 2
+        assert "error: model gpt-nope not found for provider openai" in result.output
 
     @patch("prrev.cli.review_diff", new_callable=AsyncMock)
     @patch("prrev.cli.fetch_pr", new_callable=AsyncMock)

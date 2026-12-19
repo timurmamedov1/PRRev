@@ -5,7 +5,7 @@ import io
 from rich.console import Console
 
 from prrev import formatter as fmt
-from prrev.formatter import _format_item, print_review, to_markdown
+from prrev.formatter import _format_item, print_review, terminal_safe, to_markdown
 from prrev.llm.base import ReviewItem, ReviewResult
 
 
@@ -130,3 +130,44 @@ class TestPrintReviewMarkupSafety:
         monkeypatch.setattr(fmt, "console", Console(file=io.StringIO(), force_terminal=True))
         result = ReviewResult(items=[], summary="Removed the [/tool] wrapper")
         print_review(result)
+
+
+class TestTerminalSafety:
+    def test_strips_c0_c1_and_bidi_keeps_newlines_and_tabs(self):
+        text = "a\x1b[31mb\x07c\x9bd\u202ee\u2066f\u200fg\rh\n\ti"
+        assert terminal_safe(text) == "a[31mbcdefgh\n\ti"
+
+    def test_model_text_cant_emit_escape_sequences(self, monkeypatch):
+        buf = io.StringIO()
+        monkeypatch.setattr(fmt, "console", Console(file=buf, force_terminal=False))
+        item = _item(
+            file="x.py\x1b]8;;http://evil\x07",
+            summary="\x1b[2Jcleared",
+            explanation="\u202eevil",
+        )
+        print_review(ReviewResult(items=[item], summary="sum\x1b[0m"))
+        out = buf.getvalue()
+        assert "\x1b" not in out
+        assert "\u202e" not in out
+        assert "cleared" in out
+
+    def test_unverified_location_marked(self, monkeypatch):
+        # findings at lines the diff doesnt have are flagged, they go to the
+        # review body instead of inline when posted
+        buf = io.StringIO()
+        monkeypatch.setattr(fmt, "console", Console(file=buf))
+        index = {"app.py": {"RIGHT": {10}, "LEFT": set()}}
+        result = ReviewResult(items=[_item(line=10), _item(line=99)], summary="s")
+        print_review(result, line_index=index)
+        assert buf.getvalue().count("line not in diff") == 1
+
+
+class TestMarkdownClean:
+    def test_clean_runs_on_model_fields(self):
+        result = ReviewResult(items=[_item(summary="two\nlines")], summary="sum")
+        md = to_markdown(result, clean=str.upper)
+        assert "**TWO LINES**" in md
+        assert "HERE IS WHY" in md
+        assert "SUM" in md
+        # local export stays untouched without clean
+        assert "here is why" in to_markdown(result)

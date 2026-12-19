@@ -3,7 +3,7 @@
 
 import asyncio
 
-from prrev.llm.base import LLMProvider, ReviewItem, ReviewResult
+from prrev.llm.base import LLMProvider, ModelNotFoundError, ReviewItem, ReviewResult
 
 
 def _notice(summary: str, explanation: str) -> ReviewItem:
@@ -21,7 +21,7 @@ class EnsembleProvider(LLMProvider):
     # runs the same review on every provider in parallel, then the judge
     # reconciles. degrades instead of failing: one provider down means a
     # single-model review with a notice, judge down means the primary
-    # result with a notice
+    # result with a notice. a wrong model id isnt an outage, that still raises
 
     def __init__(self, providers: list[LLMProvider], judge: LLMProvider):
         if len(providers) < 2:
@@ -54,6 +54,9 @@ class EnsembleProvider(LLMProvider):
                 # cancellation and other BaseExceptions still propagate
                 raise res
 
+        for exc in failures:
+            if isinstance(exc, ModelNotFoundError):
+                raise exc
         if not ok:
             raise failures[0]
 
@@ -67,14 +70,22 @@ class EnsembleProvider(LLMProvider):
             )
             return result
 
+        # the raw reviews stay in the --fail-on gate. otherwise one injected
+        # judge (the diff text reaches it thru quoted explanations) could
+        # drop or downgrade a finding both reviewers made and pass ci
+        raw = [item for r in ok for item in r.items]
         try:
-            return await self.judge.reconcile(ok)
+            merged = await self.judge.reconcile(ok)
+        except ModelNotFoundError:
+            raise
         except Exception as exc:
-            primary = ok[0]
-            primary.items.append(
+            merged = ok[0]
+            merged.items.append(
                 _notice(
                     "ensemble reconciliation failed, showing the primary review",
                     f"judge call failed: {exc}",
                 )
             )
-            return primary
+            raw = [item for r in ok[1:] for item in r.items]
+        merged.gate_items.extend(raw)
+        return merged

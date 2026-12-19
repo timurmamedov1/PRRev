@@ -9,11 +9,12 @@ from rich.console import Console
 
 from prrev import __version__
 from prrev.config import load_config
-from prrev.formatter import print_review, to_markdown
+from prrev.diff import line_index
+from prrev.formatter import print_review, terminal_safe, to_markdown
 from prrev.git import find_repo_root, get_diff
 from prrev.github import fetch_pr, parse_pr_url, post_review
 from prrev.llm.anthropic import AnthropicProvider
-from prrev.llm.base import ReviewResult
+from prrev.llm.base import ModelNotFoundError, ReviewItem
 from prrev.llm.ensemble import EnsembleProvider
 from prrev.llm.openai import OpenAIProvider
 from prrev.reviewer import review_diff
@@ -33,6 +34,15 @@ def _fail(message: str, *, debug: bool) -> None:
 
 def _is_github_url(target: str) -> bool:
     return target.startswith("https://github.com/") and "/pull/" in target
+
+
+def _print_items(items: list[ReviewItem]) -> None:
+    for item in items:
+        location = item.file if item.line is None else f"{item.file}:{item.line}"
+        console.print(
+            terminal_safe(f"  {item.severity.upper()} {location}: {item.summary}"),
+            markup=False,
+        )
 
 
 def _version_callback(value: bool) -> None:
@@ -122,8 +132,9 @@ async def _run(
     if _is_github_url(target):
         pr = await fetch_pr(owner, repo, number, cfg.github_token)
         diff = pr.diff
+        # title is attacker controlled, keep escape sequences off the terminal
         console.print(
-            f"reviewing PR #{pr.number}: {pr.title}",
+            f"reviewing PR #{pr.number}: {terminal_safe(pr.title)}",
             style="bold",
             markup=False,
         )
@@ -133,33 +144,9 @@ async def _run(
     result = await review_diff(llm, diff, max_items=cfg.max_items)
 
     if post:
-        items_for_api = [
-            {
-                "file": i.file,
-                "line": i.line,
-                "severity": i.severity,
-                "summary": i.summary,
-                "explanation": i.explanation,
-                "side": i.side,
-            }
-            for i in result.items
-        ]
-        # located items become inline comments, so the body only carries the
-        # summary plus items that cant be placed on a line
-        body_items = [i for i in result.items if not (i.file and i.line)]
-        has_inline = len(body_items) < len(result.items)
-        body = to_markdown(
-            ReviewResult(items=body_items, summary=result.summary),
-            show_empty_notice=not has_inline,
-        )
-        await post_review(
-            owner,
-            repo,
-            number,
-            body,
-            cfg.github_token,
-            items=items_for_api,
-        )
+        # post_review checks findings against the diff and neutralizes all
+        # posted text, everything going to github goes thru there
+        await post_review(owner, repo, number, result, cfg.github_token, diff=diff)
         console.print("\nreview posted to PR", style="bold green")
 
     return diff, result
@@ -188,7 +175,11 @@ def main(
     output: str | None = typer.Option(None, help="Write review to markdown file"),
     fail_on: str | None = typer.Option(
         None,
-        help="Exit 1 if issues at this severity or above",
+        help="Exit 1 if issues at this severity or above, or if part of the diff went unreviewed",
+    ),
+    allow_partial: bool = typer.Option(
+        False,
+        help="With --fail-on, don't fail just because part of the diff went unreviewed",
     ),
     debug: bool = typer.Option(False, help="Show full tracebacks instead of short errors"),
     version: bool = typer.Option(  # noqa: B008, how typer options work
@@ -204,6 +195,9 @@ def main(
     if fail_on and fail_on not in valid_severities:
         msg = f"error: --fail-on must be one of: {', '.join(valid_severities)}"
         console.print(msg, style="red")
+        raise typer.Exit(2)
+    if allow_partial and not fail_on:
+        console.print("error: --allow-partial only applies with --fail-on", style="red")
         raise typer.Exit(2)
 
     # mode flags pick one diff source, so combinations are rejected up front
@@ -293,7 +287,7 @@ def main(
                     number=number,
                 )
             )
-        except ValueError as e:
+        except (ValueError, ModelNotFoundError) as e:
             _fail(f"error: {e}", debug=debug)
         except Exception as e:
             _fail(f"error: review failed: {e}", debug=debug)
@@ -312,13 +306,15 @@ def main(
             result = asyncio.run(
                 review_diff(llm, diff, max_items=cfg.max_items),
             )
+        except ModelNotFoundError as e:
+            _fail(f"error: {e}", debug=debug)
         except Exception as e:
             _fail(f"error: review failed: {e}", debug=debug)
 
     # count files in the diff for the header. only header lines count,
     # added content can legitimately contain the same text
     file_count = sum(1 for line in diff.splitlines() if line.startswith("diff --git "))
-    print_review(result, file_count=file_count)
+    print_review(result, file_count=file_count, line_index=line_index(diff))
 
     # markdown output
     if output:
@@ -332,11 +328,40 @@ def main(
         out_path.write_text(to_markdown(result), encoding="utf-8")
         console.print(f"\nreview written to {output}", style="dim")
 
-    # exit code based on --fail-on threshold. tool notices (skipped files,
-    # failed chunks) dont count as findings for ci purposes
-    if fail_on and result.items:
+    # exit code based on --fail-on threshold. gate_items count too: findings
+    # cut by max_items and the raw ensemble reviews behind the judges merge
+    if fail_on:
         severity_rank = {"critical": 0, "warning": 1, "suggestion": 2}
         threshold = severity_rank[fail_on]
-        findings = (i for i in result.items if not i.notice)
-        if any(severity_rank.get(i.severity, 2) <= threshold for i in findings):
+
+        def over(items: list[ReviewItem]) -> list[ReviewItem]:
+            return [
+                i for i in items if not i.notice and severity_rank.get(i.severity, 2) <= threshold
+            ]
+
+        if over(result.items):
+            raise typer.Exit(1)
+        hidden = over(result.gate_items)
+        if hidden:
+            console.print(
+                f"\n--fail-on {fail_on}: {len(hidden)} finding(s) not shown above count "
+                "(cut by max_items, or downgraded or dropped by the ensemble judge):",
+                style="yellow",
+                markup=False,
+            )
+            _print_items(hidden)
+            raise typer.Exit(1)
+
+        # tool notices (skipped file or hunk, failed chunk, degraded ensemble)
+        # mean part of the diff went unreviewed. fail closed, otherwise padding
+        # a hunk past the context window would get it thru ci unread
+        notices = [i for i in result.items + result.gate_items if i.notice]
+        if notices and not allow_partial:
+            console.print(
+                f"\n--fail-on: review incomplete ({len(notices)} tool notice(s)), failing. "
+                "pass --allow-partial to accept a partial review",
+                style="red",
+                markup=False,
+            )
+            _print_items(notices)
             raise typer.Exit(1)

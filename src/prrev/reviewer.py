@@ -4,7 +4,8 @@
 import asyncio
 import re
 
-from prrev.llm.base import LLMProvider, ReviewItem, ReviewResult
+from prrev.diff import escape_hidden_chars, find_hidden_chars
+from prrev.llm.base import LLMProvider, ModelNotFoundError, ReviewItem, ReviewResult
 
 DIFF_HEADER = "diff --git "
 
@@ -106,6 +107,12 @@ async def review_diff(
     if not diff.strip():
         raise ValueError("empty diff")
 
+    # hidden unicode is a finding in its own right (trojan source, invisible
+    # instructions) and the model only ever sees it escaped. escaping adds no
+    # newlines, so line numbers in model findings still line up
+    hidden = find_hidden_chars(diff)
+    diff = escape_hidden_chars(diff)
+
     threshold = int(provider.max_input_tokens * CHUNK_THRESHOLD)
 
     # utf-8 byte count is a safe upper bound on tokens bc tokenizers use
@@ -114,6 +121,7 @@ async def review_diff(
     # is a network round-trip on every review
     if _byte_len(diff) <= threshold or (await provider.count_tokens(diff)) <= threshold:
         result = await provider.review(diff)
+        result.items[:0] = hidden
         return _truncate(result, max_items)
 
     # diff is too big, split by file and review in parallel
@@ -156,6 +164,10 @@ async def review_diff(
     for chunk, res in zip(reviewable, results, strict=True):
         if isinstance(res, ReviewResult):
             ok_results.append(res)
+        elif isinstance(res, ModelNotFoundError):
+            # wrong model id, every chunk fails the same way. report it
+            # instead of a pile of "file not reviewed" notices
+            raise res
         elif isinstance(res, Exception):
             failed_chunks.append((chunk, res))
         else:
@@ -203,20 +215,23 @@ async def review_diff(
             )
         )
 
+    merged.items[:0] = hidden
     return _truncate(merged, max_items)
 
 
 def _merge_results(results: list[ReviewResult]) -> ReviewResult:
     all_items: list[ReviewItem] = []
+    gate_items: list[ReviewItem] = []
     summaries: list[str] = []
 
     for r in results:
         all_items.extend(r.items)
+        gate_items.extend(r.gate_items)
         if r.summary:
             summaries.append(r.summary)
 
     summary = " ".join(summaries) if summaries else "No issues found."
-    return ReviewResult(items=all_items, summary=summary)
+    return ReviewResult(items=all_items, summary=summary, gate_items=gate_items)
 
 
 def _truncate(result: ReviewResult, max_items: int) -> ReviewResult:
@@ -226,4 +241,10 @@ def _truncate(result: ReviewResult, max_items: int) -> ReviewResult:
     # keep criticals first, then warnings, drop suggestions
     severity_order = {"critical": 0, "warning": 1, "suggestion": 2}
     sorted_items = sorted(result.items, key=lambda i: severity_order.get(i.severity, 2))
-    return ReviewResult(items=sorted_items[:max_items], summary=result.summary)
+    # dropped items still count for --fail-on, so a flood of low-value
+    # findings cant push a skipped-hunk notice out of the gate
+    return ReviewResult(
+        items=sorted_items[:max_items],
+        summary=result.summary,
+        gate_items=result.gate_items + sorted_items[max_items:],
+    )

@@ -2,7 +2,7 @@
 
 import pytest
 
-from prrev.llm.base import LLMProvider, ReviewItem, ReviewResult
+from prrev.llm.base import LLMProvider, ModelNotFoundError, ReviewItem, ReviewResult
 from prrev.llm.ensemble import EnsembleProvider
 
 
@@ -18,17 +18,23 @@ class StubProvider(LLMProvider):
         max_tokens=100_000,
         fail_review=False,
         fail_reconcile=False,
+        review_error=None,
+        reconcile_error=None,
     ):
         self.max_input_tokens = max_tokens
         self._summary = summary
         self._fail_review = fail_review
         self._fail_reconcile = fail_reconcile
+        self._review_error = review_error
+        self._reconcile_error = reconcile_error
         self.review_calls = 0
         self.reconcile_calls = 0
         self.count_calls = 0
 
     async def review(self, diff: str) -> ReviewResult:
         self.review_calls += 1
+        if self._review_error:
+            raise self._review_error
         if self._fail_review:
             raise RuntimeError("review down")
         return ReviewResult(items=[_item(self._summary)], summary=self._summary)
@@ -39,6 +45,8 @@ class StubProvider(LLMProvider):
 
     async def reconcile(self, reviews: list[ReviewResult]) -> ReviewResult:
         self.reconcile_calls += 1
+        if self._reconcile_error:
+            raise self._reconcile_error
         if self._fail_reconcile:
             raise RuntimeError("judge down")
         merged = " + ".join(r.summary for r in reviews)
@@ -106,3 +114,41 @@ class TestEnsemble:
         notices = [i for i in result.items if i.notice]
         assert len(notices) == 1
         assert "reconciliation failed" in notices[0].summary
+
+    async def test_judge_output_shown_raw_reviews_gated(self):
+        # the judge (stub) drops every finding. display stays the judges
+        # view, but both raw findings still count for --fail-on
+        a = StubProvider(summary="claude view")
+        b = StubProvider(summary="gpt view")
+        ensemble = EnsembleProvider([a, b], judge=a)
+
+        result = await ensemble.review("diff")
+        assert result.items == []
+        assert sorted(i.summary for i in result.gate_items) == ["claude view", "gpt view"]
+
+    async def test_judge_down_gates_the_unshown_review(self):
+        a = StubProvider(summary="claude view")
+        b = StubProvider(summary="gpt view")
+        ensemble = EnsembleProvider([a, b], judge=StubProvider(fail_reconcile=True))
+
+        result = await ensemble.review("diff")
+        assert [i.summary for i in result.items if not i.notice] == ["claude view"]
+        assert [i.summary for i in result.gate_items] == ["gpt view"]
+
+    async def test_unknown_model_raises_instead_of_degrading(self):
+        # a typo in one model id isnt an outage, dont hide it behind a notice
+        a = StubProvider(summary="claude view")
+        b = StubProvider(review_error=ModelNotFoundError("openai", "gpt-nope"))
+        ensemble = EnsembleProvider([a, b], judge=a)
+
+        with pytest.raises(ModelNotFoundError, match="gpt-nope"):
+            await ensemble.review("diff")
+
+    async def test_unknown_judge_model_raises(self):
+        a = StubProvider(summary="claude view")
+        b = StubProvider(summary="gpt view")
+        judge = StubProvider(reconcile_error=ModelNotFoundError("anthropic", "claude-nope"))
+        ensemble = EnsembleProvider([a, b], judge=judge)
+
+        with pytest.raises(ModelNotFoundError, match="claude-nope"):
+            await ensemble.review("diff")

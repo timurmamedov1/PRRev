@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 
-from prrev.llm.base import LLMProvider, ReviewItem, ReviewResult
+from prrev.llm.base import LLMProvider, ModelNotFoundError, ReviewItem, ReviewResult
 from prrev.reviewer import (
     _batch_hunks,
     _merge_results,
@@ -20,11 +20,23 @@ class FakeProvider(LLMProvider):
     # byte-length shortcut avoids the count_tokens network round-trip.
     # count_by_length makes token counts follow text size for chunking tests,
     # fail_on makes review raise for chunks containing that substring
-    def __init__(self, *, max_tokens=100_000, token_count=50, count_by_length=False, fail_on=None):
+    def __init__(
+        self,
+        *,
+        max_tokens=100_000,
+        token_count=50,
+        count_by_length=False,
+        fail_on=None,
+        error=None,
+        items=None,
+    ):
         self.max_input_tokens = max_tokens
         self._token_count = token_count
         self._count_by_length = count_by_length
         self._fail_on = fail_on
+        self._error = error or RuntimeError("provider blew up")
+        self._items = items or []
+        self.seen: list[str] = []
         self.count_tokens_calls = 0
         self.review_calls = 0
         self.in_flight = 0
@@ -42,9 +54,10 @@ class FakeProvider(LLMProvider):
         self.max_in_flight = max(self.max_in_flight, self.in_flight)
         try:
             await asyncio.sleep(0.001)
+            self.seen.append(diff)
             if self._fail_on and self._fail_on in diff:
-                raise RuntimeError("provider blew up")
-            return ReviewResult(items=[], summary="ok")
+                raise self._error
+            return ReviewResult(items=list(self._items), summary="ok")
         finally:
             self.in_flight -= 1
 
@@ -104,6 +117,12 @@ class TestTruncate:
         result = ReviewResult(items=items, summary="ok")
         truncated = _truncate(result, max_items=2)
         assert all(i.severity == "critical" for i in truncated.items)
+
+    def test_dropped_items_stay_in_the_gate(self):
+        items = [_item("critical")] + [_item("suggestion") for _ in range(5)]
+        result = _truncate(ReviewResult(items=items, summary="s"), max_items=2)
+        assert len(result.items) == 2
+        assert len(result.gate_items) == 4
 
     def test_preserves_summary(self):
         items = [_item() for _ in range(5)]
@@ -313,3 +332,59 @@ class TestChunkedReview:
         await review_diff(provider, diff)
         assert provider.review_calls == 12
         assert provider.max_in_flight == 5
+
+    async def test_unknown_model_raises_instead_of_notices(self):
+        # every chunk would fail the same way, one clear error beats N notices
+        provider = FakeProvider(
+            max_tokens=100,
+            count_by_length=True,
+            fail_on="diff",
+            error=ModelNotFoundError("anthropic", "claude-nope"),
+        )
+        with pytest.raises(ModelNotFoundError, match="claude-nope"):
+            await review_diff(provider, _three_file_diff())
+
+    async def test_truncated_notice_stays_in_the_gate(self):
+        # a flood of findings cant push the failed-chunk notice out of --fail-on
+        findings = [_item("critical", line=n) for n in range(5)]
+        provider = FakeProvider(
+            max_tokens=100, count_by_length=True, fail_on="bar.py", items=findings
+        )
+        result = await review_diff(provider, _three_file_diff(), max_items=3)
+        assert not any(i.notice for i in result.items)
+        assert any(i.notice for i in result.gate_items)
+
+
+HIDDEN_DIFF = (
+    "diff --git a/auth.py b/auth.py\n"
+    "--- a/auth.py\n"
+    "+++ b/auth.py\n"
+    "@@ -1,1 +1,2 @@\n"
+    " import os\n"
+    "+if user != 'admin\u202e':  # \u200bok\n"
+)
+
+
+class TestHiddenUnicode:
+    async def test_reported_as_critical_and_escaped_for_the_model(self):
+        provider = FakeProvider()
+        result = await review_diff(provider, HIDDEN_DIFF)
+        assert provider.seen[0].count("<U+202E>") == 1
+        assert "<U+200B>" in provider.seen[0]
+        assert "\u202e" not in provider.seen[0]
+        hidden = [i for i in result.items if "hidden unicode" in i.summary]
+        assert len(hidden) == 1
+        assert hidden[0].severity == "critical"
+        assert hidden[0].notice is False
+        assert (hidden[0].file, hidden[0].line) == ("auth.py", 2)
+
+    async def test_survives_truncation(self):
+        # criticals sort first, so a findings flood cant cut it
+        provider = FakeProvider(items=[_item("warning") for _ in range(10)])
+        result = await review_diff(provider, HIDDEN_DIFF, max_items=2)
+        assert result.items[0].summary.startswith("hidden unicode")
+
+    async def test_found_in_chunked_path(self):
+        provider = FakeProvider(max_tokens=100, count_by_length=True)
+        result = await review_diff(provider, _three_file_diff() + HIDDEN_DIFF)
+        assert any("hidden unicode" in i.summary for i in result.items)
