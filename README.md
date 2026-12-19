@@ -37,8 +37,11 @@ prrev https://github.com/user/repo/pull/42 --post
 # write review to a markdown file
 prrev . --output review.md
 
-# fail in CI if there are warnings or worse
+# fail in CI if there are warnings or worse, or if part of the diff went unreviewed
 prrev . --fail-on warning
+
+# same, but accept a partial review (skipped or failed chunks) as long as nothing was found
+prrev . --fail-on warning --allow-partial
 
 # review with both providers and reconcile the findings
 prrev . --provider both
@@ -67,9 +70,9 @@ Or use a config file at `~/.config/prrev/config.toml`:
 ```toml
 [llm]
 provider = "anthropic"
-model = "claude-haiku-4-5"          # used in single-provider mode
-anthropic_model = "claude-opus-4-8" # per-provider, used in ensemble mode
-openai_model = "gpt-5.4-mini"
+model = "claude-sonnet-5-5"         # used in single-provider mode
+anthropic_model = "claude-opus-5-5" # per-provider, used in ensemble mode
+openai_model = "gpt-6.2-sol"
 anthropic_api_key = "YOUR_ANTHROPIC_KEY"
 
 [github]
@@ -97,7 +100,7 @@ prrev . --provider anthropic
 prrev . --provider openai
 
 # override the model
-prrev . --provider anthropic --model claude-opus-4-8
+prrev . --provider anthropic --model claude-fable-5-2
 ```
 
 ### Models you can use
@@ -106,25 +109,19 @@ prrev . --provider anthropic --model claude-opus-4-8
 
 | Model | ID |
 |---|---|
-| Claude Fable 5 | `claude-fable-5` |
-| Claude Sonnet 5 | `claude-sonnet-5` (default) |
-| Claude Opus 4.8 | `claude-opus-4-8` |
-| Claude Opus 4.7 | `claude-opus-4-7` |
-| Claude Opus 4.6 | `claude-opus-4-6` |
-| Claude Haiku 4.5 | `claude-haiku-4-5` |
+| Claude Opus 5.5 | `claude-opus-5-5` (default) |
+| Claude Fable 5.2 | `claude-fable-5-2` |
+| Claude Sonnet 5.5 | `claude-sonnet-5-5` |
+| Claude Haiku 5.5 | `claude-haiku-5-5` |
 
 **OpenAI:**
 
 | Model | ID |
 |---|---|
-| GPT-5.6 Sol | `gpt-5.6-sol` (most capable) |
-| GPT-5.6 Terra | `gpt-5.6-terra` (default, balanced) |
-| GPT-5.6 Luna | `gpt-5.6-luna` (cheaper) |
-| GPT-5.5 | `gpt-5.5` |
-| GPT-5.4 mini | `gpt-5.4-mini` |
-| GPT-5.4 nano | `gpt-5.4-nano` |
-
-Older models like `gpt-4o` still work but are deprecated by OpenAI.
+| GPT-6.3 Astra | `gpt-6.3-astra` |
+| GPT-6.2 Sol | `gpt-6.2-sol` (default) |
+| GPT-6.1 Terra | `gpt-6.1-terra` (balanced) |
+| GPT-6 Luna | `gpt-6-luna` (cheaper) |
 
 ### Ensemble mode
 
@@ -138,26 +135,36 @@ prrev . --provider both
 prrev . --provider both --judge openai
 
 # choose each provider's model
-prrev . --provider both --model anthropic=claude-haiku-4-5 --model openai=gpt-5.4-mini
+prrev . --provider both --model anthropic=claude-sonnet-5-5 --model openai=gpt-6.1-terra
 ```
 
-Findings flagged by both models are marked as higher confidence. If one provider fails, the review degrades to a single-model review with a notice instead of failing. Ensemble mode needs both API keys set and costs roughly double a single review, plus one reconciliation call per chunk.
+Findings flagged by both models are marked as higher confidence. If one provider fails, the review degrades to a single-model review with a notice instead of failing. The output shows the judge's merged review, but `--fail-on` also checks every finding from both raw reviews, so a finding from either model still fails CI even if the judge drops it. Ensemble mode needs both API keys set and costs roughly double a single review, plus one reconciliation call per chunk.
 
 ## How It Works
 
-The diff is sent to the LLM using each provider's structured output mechanism: Anthropic's tool use and OpenAI's `response_format` with a JSON schema. This guarantees the response matches the expected structure at the API level without fragile JSON text parsing.
+The diff is sent to the LLM using each provider's structured output mechanism: Anthropic's strict tool use and OpenAI's `response_format` with a strict JSON schema. The response matches the expected structure at the API level without fragile JSON text parsing. If a Claude model answers without calling the tool, PRRev retries once and then reports an error. Refusals and responses cut off at the output limit are reported as errors too.
 
-For large diffs, PRRev automatically chunks by file based on actual token counts (not character estimates) and reviews each chunk in parallel. A single file too large for the context window is split further into hunk batches, so even oversized files get reviewed. Results are merged and truncated by severity: suggestions are dropped first, then warnings. Critical issues are never dropped.
+For large diffs, PRRev automatically chunks by file based on actual token counts (not character estimates) and reviews each chunk in parallel. A single file too large for the context window is split further into hunk batches, so even oversized files get reviewed. Results are merged and truncated by severity: suggestions are dropped first, then warnings. Findings cut from the output still count toward `--fail-on`.
+
+### Untrusted PRs
+
+The diff is written by whoever opened the PR, so PRRev treats it, and everything the model says about it, as untrusted:
+
+- Invisible Unicode in added lines (bidi controls like U+202E, zero-width characters, tag characters) is reported as a critical finding with file and line, and the model sees it as visible `<U+XXXX>` escapes. A byte order mark at the very start of a file is allowed.
+- With `--post`, only findings on lines that are really in the diff become inline comments. The rest go into the review body.
+- Everything posted is neutralized: @mentions can't ping anyone, links, images and raw HTML don't render, URLs are defanged, and the length stays under GitHub's limit.
+- Control characters and bidi controls are stripped from model output and the PR title before they reach your terminal.
+- The diff is wrapped in a random tag and the model is told it's data and not to be treated as instructions. This does make prompt injection harder but can't completely rule it out, which is why the checks above don't rely on the model.
 
 ## Exit Codes
 
 - `0:` review completed, no issues at or above `--fail-on` threshold
-- `1:` issues found at or above `--fail-on` threshold
-- `2:` tool error (missing API key, invalid args, network failure)
+- `1:` issues found at or above `--fail-on` threshold, or (with `--fail-on`) part of the diff went unreviewed
+- `2:` tool error (missing API key, unknown model, invalid args, network failure)
 
-Tool notices (a file skipped for size, a failed chunk) render as warnings but never count toward `--fail-on`, so CI fails only on real findings.
+With `--fail-on`, a review that couldn't cover the whole diff fails closed: any tool notice (a file or hunk skipped for size, a failed or refused chunk, a degraded ensemble) exits `1`, whatever the threshold. Pass `--allow-partial` to accept partial reviews and fail only on findings. Without `--fail-on`, notices are just shown as warnings. Findings from the hidden Unicode check count like any other critical finding.
 
-## Tech Stack
+## Stack
 
 - **Typer:** CLI framework
 - **Rich:** terminal output with colored severity panels
